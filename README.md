@@ -12,6 +12,51 @@ KV 写入和对应的变更事件在同一 SQLite 事务中提交，顺序号表
 
 `prune()` 在一次调用中删除每条已无投递义务的日志并返回实际删除的 `changes` 行数：任一全量消费者未确认到、或任一活动装载的 `cut` 小于该序号、或任一匹配范围订阅未确认到的事件都会保留，其余删除——即使前后仍有必须保留的行。回收形成的合法缺号不会让范围订阅误报日志丢失，也不会让全量流或装载接流缺事件。
 
+## 并行订阅（parallel subscription，按键接力）
+
+同一路由索引可以开多个 worker 共同消化一个 `ChangeFeed`：`register_parallel(consumer, scopes)` 的名称、范围与命名空间归属规则与 `register_scoped` 完全一致，返回注册时的全局已提交水位，只承接此后提交的匹配事件。同名同范围重试返回原水位并保留全部领取/完成进度；换范围、与旧式全量/范围订阅或活动装载同名都抛 `ValueError`，旧式入口同样不能接管并行名称。最多 32 个并行订阅，每个最多 8 个命名空间。
+
+`claim_parallel(consumer, *, limit=100, lease_seconds=30)` 返回 `(token, event)` 元组组成的元组，`event` 与 `read` 的字典格式相同，`token` 是库分配的非空不透明字符串。每个键只有最早的未完成事件可被领取，未过期的领取会让该键暂时跳过，因此一个热键卡住时空闲 worker 仍可领取其他键；同一个键的删除与重建严格按提交顺序接力。结果按 `seq` 由小到大、至多 `limit`（1–100）项；`lease_seconds` 为 1–3600，两者都必须是非布尔整数。不同订阅各自维护领取，互不阻塞。`complete_parallel(consumer, token)` 只接受本订阅仍有效的本次领取，返回完成的事件序号，随后该键的下一条才可领取。到期时刻本身即视为过期：原事件可被重新领取，且新 token 与此前任何 token 都不同；过期、已用、未知或属于其他订阅的 token 一律抛 `ValueError` 且不改任何状态。两个新入口遇到未知或非并行名称抛 `KeyError`；旧 `read`/`acknowledge` 对并行名称沿用未知名称行为。
+
+这是**至少一次**投递：worker 崩溃、租约超时后同一事件会带着新 token 再次发出。调用方的外部索引写入必须按 `(键, seq)` 幂等处理重复与迟到投递——完成只表示该序号已处理，库不验证下游副作用。可用 `ChangeFeed(path, clock=...)` 注入无参秒钟函数便于测试，省略时使用系统时钟；访问同一库的所有连接必须共用同一非倒退时基（默认墙钟可跨进程比较，故重开库后旧租约仍会按时过期）。
+
+`prune()` 把并行订阅纳入同一套逐行保留判断：任一适用的并行订阅尚未完成某条变更（无论未领取、处理中还是已超时）就保留该行；只有全部适用订阅都完成，且旧式全量、范围订阅与活动装载也解除保留义务后才回收。较早的键卡住不会挡住同次回收中其他已无义务的较晚行；库中只有并行订阅时，从未匹配任何订阅的变更也可单独回收。完全没有消费者和装载时仍不回收。
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from changefeed import ChangeFeed
+
+# 调用方自己的外部索引：按 (键, seq) 记录已应用版本，天然幂等。
+applied = {}
+
+def index_write(key, seq, event):
+    if applied.get(key, -1) >= seq:
+        return  # 重复或迟到投递：同一个 (键, seq) 只生效一次
+    applied[key] = seq
+
+with TemporaryDirectory() as tmp:
+    feed = ChangeFeed(Path(tmp) / "state.db")
+    assert feed.register_parallel("routes", ["red", "blue"]) == 0
+    feed.put("red/hot", b"A"); feed.delete("red/hot"); feed.put("red/free", b"B")
+
+    # 每个 worker 领取一批租约；每个键只给出最早的未完成事件。
+    for token, event in feed.claim_parallel("routes", limit=100, lease_seconds=30):
+        index_write(event["key"], event["seq"], event)   # 外部写入按 (键, seq) 幂等
+        feed.complete_parallel("routes", token)          # 该键的下一条现在才可领取
+
+    # 租约到期后重新领取会拿到同一事件，但 token 已变：
+    #   1) 旧 token 完成时抛 ValueError，绝不改变新领取；
+    #   2) 外部索引按 (键, seq) 去重，重复/迟到投递写成同一个版本即可。
+    for token, event in feed.claim_parallel("routes"):
+        try:
+            feed.complete_parallel("routes", token)
+        except ValueError:
+            pass  # token 已过期或被别的 worker 用掉：本次结果作废，等下一轮领取
+    feed.prune()  # 只回收所有适用订阅都已完成、且无其他保留义务的行
+```
+
+
 ```python
 from pathlib import Path
 from tempfile import TemporaryDirectory

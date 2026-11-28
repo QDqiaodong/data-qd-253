@@ -1,6 +1,7 @@
 """SQLite key/value commits with durable ordered change delivery and acknowledgements."""
 import secrets
 import sqlite3
+import time
 from contextlib import closing
 
 
@@ -25,8 +26,14 @@ def _check_text(value, what):
 class ChangeFeed:
     _MAX_BOOTSTRAPS = 4
     _MAX_SCOPES = 8
+    _MAX_PARALLEL = 32
 
-    def __init__(self, path):
+    def __init__(self, path, clock=None):
+        # ``clock`` is a zero-argument callable returning non-regressing
+        # seconds. It is stored in the database file as absolute deadlines, so
+        # every connection (including processes that reopen the database) must
+        # share the same time base; the default is the system wall clock.
+        self._clock = time.time if clock is None else clock
         self.path = str(path)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.executescript("""
@@ -37,6 +44,10 @@ class ChangeFeed:
                 CREATE TABLE IF NOT EXISTS bootstrap_items (ticket TEXT NOT NULL, key TEXT NOT NULL, value BLOB NOT NULL, PRIMARY KEY (ticket, key)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS consumer_scopes (consumer TEXT NOT NULL, namespace TEXT NOT NULL, PRIMARY KEY (consumer, namespace)) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS parallel_consumers (name TEXT PRIMARY KEY, start_seq INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS parallel_scopes (consumer TEXT NOT NULL, namespace TEXT NOT NULL, PRIMARY KEY (consumer, namespace)) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS parallel_keys (consumer TEXT NOT NULL, key TEXT NOT NULL, done_seq INTEGER NOT NULL, PRIMARY KEY (consumer, key)) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS parallel_claims (token TEXT PRIMARY KEY, consumer TEXT NOT NULL, seq INTEGER NOT NULL, key TEXT NOT NULL, expires_at REAL NOT NULL);
             """)
             # Databases written before scoped delivery gain the namespace column
             # in place; their old rows keep NULL and simply never match a scope.
@@ -44,7 +55,11 @@ class ChangeFeed:
                 db.execute("ALTER TABLE changes ADD COLUMN ns TEXT")
             db.executescript("""
                 CREATE INDEX IF NOT EXISTS changes_ns ON changes(ns);
+                CREATE INDEX IF NOT EXISTS changes_ns_key_seq ON changes(ns, key, seq);
                 CREATE INDEX IF NOT EXISTS consumer_scopes_namespace ON consumer_scopes(namespace);
+                CREATE INDEX IF NOT EXISTS parallel_scopes_namespace ON parallel_scopes(namespace);
+                CREATE INDEX IF NOT EXISTS parallel_claims_consumer_key ON parallel_claims(consumer, key);
+                CREATE INDEX IF NOT EXISTS parallel_claims_expires ON parallel_claims(expires_at);
             """)
 
     def _db(self): return sqlite3.connect(self.path)
@@ -82,6 +97,8 @@ class ChangeFeed:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM consumer_scopes WHERE consumer=?", (consumer,)).fetchone() is not None:
                 raise ValueError("consumer is registered with namespace scopes")
+            if db.execute("SELECT 1 FROM parallel_consumers WHERE name=?", (consumer,)).fetchone() is not None:
+                raise ValueError("consumer is a parallel subscription")
             exists = db.execute("SELECT 1 FROM consumers WHERE name=?", (consumer,)).fetchone()
             loading = db.execute("SELECT 1 FROM bootstraps WHERE consumer=?", (consumer,)).fetchone()
             if loading is not None and exists is None:
@@ -101,6 +118,8 @@ class ChangeFeed:
         if len(set(scopes)) != len(scopes): raise ValueError("scopes must be distinct")
         with closing(self._db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM parallel_consumers WHERE name=?", (consumer,)).fetchone() is not None:
+                raise ValueError("consumer is a parallel subscription")
             row = db.execute("SELECT ack FROM consumers WHERE name=?", (consumer,)).fetchone()
             if row is not None:
                 stored = {r[0] for r in db.execute("SELECT namespace FROM consumer_scopes WHERE consumer=?", (consumer,))}
@@ -115,6 +134,139 @@ class ChangeFeed:
             db.execute("INSERT INTO consumers VALUES(?,?)", (consumer, tip))
             db.executemany("INSERT INTO consumer_scopes VALUES(?,?)", ((consumer, ns) for ns in scopes))
             return tip
+
+    def register_parallel(self, consumer, scopes):
+        """Subscribe ``consumer`` to parallel, key-relayed index work.
+
+        Only changes committed after the returned high-water mark are
+        delivered. Re-registering the same name with the same scopes returns
+        the original watermark and keeps every per-key claim/completion.
+        """
+        _check_text(consumer, "consumer name")
+        if not isinstance(scopes, (list, tuple)) or not 1 <= len(scopes) <= self._MAX_SCOPES:
+            raise ValueError("scopes must be a list or tuple of 1..%d namespaces" % self._MAX_SCOPES)
+        for namespace in scopes:
+            _check_text(namespace, "namespace")
+            if "/" in namespace: raise ValueError("namespace must not contain '/'")
+        if len(set(scopes)) != len(scopes): raise ValueError("scopes must be distinct")
+        with closing(self._db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT start_seq FROM parallel_consumers WHERE name=?", (consumer,)).fetchone()
+            if row is not None:
+                stored = {r[0] for r in db.execute("SELECT namespace FROM parallel_scopes WHERE consumer=?", (consumer,))}
+                if stored != set(scopes): raise ValueError("scopes of an existing subscription cannot be changed")
+                return row[0]
+            if db.execute("SELECT 1 FROM consumers WHERE name=?", (consumer,)).fetchone() is not None:
+                raise ValueError("consumer name is already used by an old-style subscription")
+            if db.execute("SELECT 1 FROM bootstraps WHERE consumer=?", (consumer,)).fetchone() is not None:
+                raise ValueError("consumer is being bootstrapped and cannot register yet")
+            if db.execute("SELECT COUNT(*) FROM parallel_consumers").fetchone()[0] >= self._MAX_PARALLEL:
+                raise ValueError("too many parallel subscriptions")
+            tip = self._watermark(db)
+            db.execute("INSERT INTO parallel_consumers VALUES(?,?)", (consumer, tip))
+            db.executemany("INSERT INTO parallel_scopes VALUES(?,?)", ((consumer, ns) for ns in scopes))
+            return tip
+
+    def claim_parallel(self, consumer, *, limit=100, lease_seconds=30):
+        """Lease the earliest outstanding event of each free matching key.
+
+        Returns a tuple of ``(token, event)`` pairs ordered by ``seq``. A key
+        is skipped while an unexpired lease on it exists and while an earlier
+        event of the same key is unfinished, so per-key delete/recreate order
+        is always relayed in commit order.
+        """
+        if type(limit) is not int or not 1 <= limit <= 100: raise ValueError("limit must be an integer in 1..100")
+        if type(lease_seconds) is not int or not 1 <= lease_seconds <= 3600:
+            raise ValueError("lease_seconds must be an integer in 1..3600")
+        with closing(self._db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT start_seq FROM parallel_consumers WHERE name=?", (consumer,)).fetchone()
+            if row is None: raise KeyError(consumer)
+            start_seq = row[0]
+            now = self._clock()
+            # Lapsed leases are dead at this instant; drop them so their keys
+            # can be relayed again with a fresh, different token.
+            db.execute("DELETE FROM parallel_claims WHERE expires_at<=?", (now,))
+            namespaces = tuple(r[0] for r in db.execute(
+                "SELECT namespace FROM parallel_scopes WHERE consumer=?", (consumer,)))
+            if not namespaces:
+                return ()
+            blocked = {r[0] for r in db.execute(
+                "SELECT DISTINCT key FROM parallel_claims WHERE consumer=?", (consumer,))}
+            # Walk each namespace's (key, seq) index instead of scanning a hot
+            # key's full history: the first row of a key is one index seek, and
+            # keys whose whole prefix is already finished take at most a second.
+            candidates = []
+            marks = {}
+            for namespace in namespaces:
+                after_key = None
+                while True:
+                    if after_key is None:
+                        row = db.execute(
+                            "SELECT key, seq FROM changes WHERE ns=? ORDER BY key, seq LIMIT 1",
+                            (namespace,)).fetchone()
+                    else:
+                        row = db.execute(
+                            "SELECT key, seq FROM changes WHERE ns=? AND key>? ORDER BY key, seq LIMIT 1",
+                            (namespace, after_key)).fetchone()
+                    if row is None: break
+                    marks[row[0]] = namespace  # a key always maps to one namespace
+                    after_key = row[0]
+            for key, namespace in marks.items():
+                if key in blocked:
+                    continue
+                done = db.execute(
+                    "SELECT done_seq FROM parallel_keys WHERE consumer=? AND key=?", (consumer, key)).fetchone()
+                # The first row this subscription actually owes is past both
+                # the registration watermark and the per-key completion point.
+                horizon = max(start_seq, done[0] if done is not None else start_seq)
+                nxt = db.execute(
+                    "SELECT seq FROM changes WHERE ns=? AND key=? AND seq>? ORDER BY seq LIMIT 1",
+                    (namespace, key, horizon)).fetchone()
+                if nxt is None:
+                    continue
+                candidates.append((nxt[0], key))
+            candidates.sort()
+            candidates = candidates[:limit]
+            if not candidates:
+                return ()
+            db.execute("INSERT OR IGNORE INTO meta VALUES('claim_token',0)")
+            results = []
+            for seq, key in candidates:
+                db.execute("UPDATE meta SET value=value+1 WHERE name='claim_token'")
+                number = db.execute("SELECT value FROM meta WHERE name='claim_token'").fetchone()[0]
+                token = "claim-" + format(number, "x") + "-" + secrets.token_hex(8)
+                db.execute("INSERT INTO parallel_claims VALUES(?,?,?,?,?)",
+                           (token, consumer, seq, key, now + lease_seconds))
+                event = db.execute(
+                    "SELECT seq,key,operation,old_value,new_value FROM changes WHERE seq=?",
+                    (seq,)).fetchone()
+                results.append((token, {"seq": event[0], "key": event[1], "operation": event[2],
+                                        "old": event[3], "new": event[4]}))
+            return tuple(results)
+
+    def complete_parallel(self, consumer, token):
+        """Finish one live lease; return the completed event's sequence."""
+        if not isinstance(token, str) or not token: raise ValueError("invalid completion token")
+        with closing(self._db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM parallel_consumers WHERE name=?", (consumer,)).fetchone() is None:
+                raise KeyError(consumer)
+            now = self._clock()
+            lease = db.execute(
+                "SELECT seq, key, expires_at, consumer FROM parallel_claims WHERE token=?",
+                (token,)).fetchone()
+            # Unknown, already used (consumed tokens are deleted), expired, or
+            # foreign tokens are all rejected without touching any state.
+            if lease is None or lease[2] <= now or lease[3] != consumer:
+                raise ValueError("unknown, expired or foreign completion token")
+            seq, key = lease[0], lease[1]
+            db.execute("""
+                INSERT INTO parallel_keys(consumer,key,done_seq) VALUES(?,?,?)
+                ON CONFLICT(consumer,key) DO UPDATE SET done_seq=excluded.done_seq
+            """, (consumer, key, seq))
+            db.execute("DELETE FROM parallel_claims WHERE token=?", (token,))
+            return seq
 
     def read(self, consumer, *, limit=100):
         if type(limit) is not int or limit < 1: raise ValueError("limit must be positive")
@@ -182,17 +334,27 @@ class ChangeFeed:
             ack = db.execute("SELECT MIN(ack) FROM consumers WHERE name NOT IN (SELECT consumer FROM consumer_scopes)").fetchone()[0]
             cut = db.execute("SELECT MIN(cut) FROM bootstraps").fetchone()[0]
             if ack is None and cut is None:
-                if db.execute("SELECT 1 FROM consumers LIMIT 1").fetchone() is None:
+                if (db.execute("SELECT 1 FROM consumers LIMIT 1").fetchone() is None
+                        and db.execute("SELECT 1 FROM parallel_consumers LIMIT 1").fetchone() is None):
                     return 0
             # A row is still owed to a scoped subscription while that
             # subscription's ack has not reached it; anything else at or before
             # the horizon is reclaimable even when its neighbours must stay.
             guard = ("NOT EXISTS (SELECT 1 FROM consumer_scopes cs JOIN consumers c2 ON c2.name=cs.consumer"
                      " WHERE cs.namespace=changes.ns AND c2.ack<changes.seq)")
+            # A parallel subscription retains every matching change past its
+            # registration watermark until that exact key has been completed up
+            # to the change's sequence. Leases do not matter here: a timed-out
+            # delivery is still owed and must not be reclaimed.
+            pguard = ("NOT EXISTS (SELECT 1 FROM parallel_scopes ps JOIN parallel_consumers pc ON pc.name=ps.consumer"
+                      " WHERE ps.namespace=changes.ns AND pc.start_seq<changes.seq"
+                      " AND COALESCE((SELECT pk.done_seq FROM parallel_keys pk"
+                      " WHERE pk.consumer=ps.consumer AND pk.key=changes.key), pc.start_seq)<changes.seq)")
             horizons = [h for h in (ack, cut) if h is not None]
             if horizons:
-                return db.execute("DELETE FROM changes WHERE seq<=? AND " + guard, (min(horizons),)).rowcount
-            return db.execute("DELETE FROM changes WHERE " + guard).rowcount
+                return db.execute("DELETE FROM changes WHERE seq<=? AND " + guard + " AND " + pguard,
+                                  (min(horizons),)).rowcount
+            return db.execute("DELETE FROM changes WHERE " + guard + " AND " + pguard).rowcount
 
     def start_bootstrap(self, consumer):
         """Begin a snapshot load for ``consumer``; return ``(ticket, cut)``."""
@@ -201,6 +363,8 @@ class ChangeFeed:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM consumer_scopes WHERE consumer=?", (consumer,)).fetchone() is not None:
                 raise ValueError("scoped subscriptions cannot be bootstrapped")
+            if db.execute("SELECT 1 FROM parallel_consumers WHERE name=?", (consumer,)).fetchone() is not None:
+                raise ValueError("parallel subscriptions cannot be bootstrapped")
             if db.execute("SELECT 1 FROM bootstraps WHERE consumer=?", (consumer,)).fetchone() is not None:
                 raise ValueError("a bootstrap is already active for this consumer")
             if db.execute("SELECT COUNT(*) FROM bootstraps").fetchone()[0] >= self._MAX_BOOTSTRAPS:
