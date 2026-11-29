@@ -85,6 +85,78 @@ with TemporaryDirectory() as tmp:
     assert feed.prune() == 3                          # 三条都已无投递义务
 ```
 
+## 条件批提交（观察票据）
+
+管理端迁移一批键时先观察、后提交：`observe_ranges(ranges)` 接收 1–8 个 `(lower, upper)` 对，按 Unicode 码点顺序解释为左闭右开区间；端点是非空、不超过 256 字节的 UTF-8 字符串且 `lower < upper`，区间可相邻但不得重叠，输入顺序无意义。返回 `(ticket, cut, rows)`：`rows` 是区间内至多 256 个、按键排序的 `(key, bytes_value)`，`cut` 是观察时最后已提交的全局序号（空历史为 0，回收不会使其倒退），三者取自同一数据库状态。票据是库分配的非空不透明字符串，可在另一连接或进程重开后使用。
+
+票据在“当前水位与 `cut` 之差不超过 512”时有效；每库至多 16 个未结束票据（含已冲突票据），超额或失败的观察抛 `ValueError` 且不占容量。`discard_observation(ticket)` 结束票据并返回 `None`；提交、放弃遇到未知、已结束或已过期票据都抛 `KeyError`。只要 `cut` 之后有一次**实际提交**的变更落入任一观察区间（即使键后来恢复原值或删回缺失状态、即使日志已回收），票据就永久冲突；区间外写入、无变化 `put`、对缺失键的 `delete` 和回滚的写入都不产生冲突。判断冲突的附加数据随窗口和票据回收，不随历史累计。
+
+`commit_batch(ticket, operations)` 在**同一个 SQLite 事务**内完成校验与写入：`operations` 是 1–64 个 `("put", key, bytes)` 或 `("delete", key)`，键非空、不超过 256 字节且在批内唯一、值不超过 4096 字节，并且每个键都必须落在票据区间内。校验顺序固定为：先格式（`ValueError`），再确认票据可用（`KeyError`），再核对覆盖范围（`ValueError`），最后检查观察冲突（`ObservationConflict`，它是公开的 `ValueError` 子类）；覆盖与冲突检查对本来会整批无变化的请求同样生效。有效批次按输入顺序执行，复用单键操作的值、空操作与事件语义，返回实际产生的序号元组；整批无变化返回 `()`、不推进水位，但仍结束票据。参数错误、冲突或 SQL 写入失败都不结束票据，且 KV、事件、水位与其他票据的冲突状态不留任何部分结果。重试前无需重新观察，冲突后则应重新 `observe_ranges` 再提交。
+
+## 整批消费者（register_commits）
+
+索引副本需要拿到**整次提交**才能在自己的事务里一起删旧路由、写新路由。`register_commits(consumer)` 注册整批消费者，首次注册从当时全局水位起步并返回该值，同名重复注册返回当前确认位置；与全量、范围、并行名称或活动装载互撞抛 `ValueError`，最多 32 个整批消费者（不限制旧消费者）。旧 `read`/`acknowledge` 对整批名称沿用未知名称行为，整批入口对未知或其他类型名称抛 `KeyError`。
+
+`read_commits(consumer, *, event_limit=100)` 返回 `(last_seq, events)` 对的元组，每一对是一次提交：单键旧调用各自成组，一次 `commit_batch` 的全部事件成一组（无变化批次不出现），事件字典格式与旧 `read` 一致。`event_limit` 是 1–256 的非布尔整数；按序返回能装入预算的最长**整组**前缀，首组自身超预算时单独返回整个首组，无组可读时返回 `()`。`acknowledge_commit(consumer, last_seq)` 确认截至该提交末尾的所有完整组，允许跳过若干组直接确认，重复确认当前位置总是成功（即便该行已回收）；中间事件、倒退、超前或非整数序号（含布尔值）抛 `ValueError` 且进度不动。
+
+整批消费者为完整未确认后缀保留事件：某组在被整批确认前不可局部回收；确认后，范围/并行订阅仍可单独保留组内它们需要的行，其余允许先删。后来注册的整批消费者从当前水位起步，不会把旧组残留行当成新提交。`prune()` 把整批消费者的最小确认位置并入回收义务，返回实际删除的事件数。
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from changefeed import ChangeFeed, ObservationConflict
+
+with TemporaryDirectory() as tmp:
+    path = Path(tmp) / "routes.db"
+    admin = ChangeFeed(path)
+    admin.register("audit")                       # 旧的逐条全量审计
+    admin.put("route/old", b"A")                  # 单键旧调用，自成一次提交
+    index = ChangeFeed(path)
+    assert index.register_commits("routes") == 1  # 整批索引从当前水位起步
+
+    # 管理端先观察要迁移的键区间，再决定删什么、写什么。
+    ticket, cut, rows = admin.observe_ranges([("route/", "route0")])
+    assert rows == (("route/old", b"A"),)
+
+    # 另一连接在观察之后改动了同一区间（哪怕最后把值恢复回来）。
+    other = ChangeFeed(path)
+    other.delete("route/old"); other.put("route/old", b"A")
+    try:
+        admin.commit_batch(ticket, [("put", "route/new", b"A"), ("delete", "route/old")])
+    except ObservationConflict:
+        ticket, cut, rows = admin.observe_ranges([("route/", "route0")])  # 重新观察
+
+    # 重新观察后，整次迁移作为一个事务、一组事件提交（删除与写入连续编号）。
+    assert admin.commit_batch(
+        ticket, [("put", "route/new", b"A"), ("delete", "route/old")]) == (4, 5)
+
+    # 索引端按预算逐页读取整组：单键提交各自是单事件组，多事件的迁移组永远
+    # 作为整体返回（event_limit=1 也不会把它拆成半组），每组在一个副本事务
+    # 内应用后再按组确认。
+    applied = []
+    while True:
+        page = index.read_commits("routes", event_limit=1)
+        if not page:
+            break
+        for last_seq, events in page:
+            applied.extend((e["key"], e["operation"]) for e in events)
+            index.acknowledge_commit("routes", last_seq)
+    assert applied == [
+        ("route/old", "delete"),                  # seq 2：冲突期间的单键删除
+        ("route/old", "put"),                     # seq 3：冲突期间的单键重建
+        ("route/new", "put"), ("route/old", "delete")]  # seq 4,5：整组迁移
+    assert index.read_commits("routes") == ()
+
+    # 后来注册的整批消费者从当前水位起步，不会把旧组残留行当成新提交。
+    assert ChangeFeed(path).register_commits("mirror") == 5
+
+    # 旧审计仍然逐条读取和确认同一段历史（冲突期间的删除、重建也各是一条）。
+    audit_events = admin.read("audit")
+    assert [e["key"] for e in audit_events] == [
+        "route/old", "route/old", "route/old", "route/new", "route/old"]
+    assert len(audit_events) == 5
+```
+
 ## 新副本引导（bootstrap）
 
 `start_bootstrap(consumer)` 固定一个切点 `cut`（开始时已提交的最后一个序号，日志清空后仍取自历史水位），并把切点时刻的 KV 快照存入数据库中的 `bootstrap_items`，返回不透明票据 `(ticket, cut)`。装载方用 `bootstrap_page(ticket, after=..., limit=...)` 按键的 Unicode 码点顺序分批取 `(key, value)`，只持有当前页和 `after` 即可续读；进程可退出，重开同一数据库后继续。切点之后写入/删除/更新不会进入既有票据的快照，接受新切点之前已有的键；别处写入照常可用。
