@@ -192,4 +192,68 @@ with TemporaryDirectory() as tmp:
     assert [e["seq"] for e in resumed.read("index")] == [4, 5]
 ```
 
+## 在线搬迁主库（managed relocation）
+
+主库文件可以在 ChangeFeed 持续服务期间迁到另一块磁盘，全程由源库提供读写。控制文件放在不会被迁走的位置，记录当前主库路径与搬迁进度；业务进程始终用控制文件重开，切换后自动跟随新主库，不再访问旧路径，也不会在旧路径重建空库。
+
+首次启用时传入**已存在**的 ChangeFeed 库 `source`，以后只带 `control_path` 重开即可；路径参数接受字符串或 `os.PathLike`，控制文件、源库、目标库是三个互异的普通文件路径，可位于不同本地磁盘。未纳入管理的调用方仍可直接 `ChangeFeed(path, clock=...)` 原地打开旧库，旧用法完全保留。
+
+- `start_relocation(destination)`：开始一次搬迁，目标必须是尚不存在的文件，返回不透明票据。同一控制文件同时只允许一项在途搬迁；在途期间对同一目标重试返回原票据，换目标、目标已存在或参数非法抛 `ValueError`。搬迁开始即在源库安装变更捕获，此后的每次已提交业务变化都进入追加中继日志，写入只落在源库盘，**不要求目标盘可用**。
+- `step_relocation(ticket, *, row_limit=64)`：推进一步，返回 `(moved, ready)`。`row_limit` 是 1–256 的非布尔整数；`moved` 是本步实际搬运的业务行数（初次复制、改写、删除都计入，同一行可合并），内部控制记录与 SQLite 自增水位不计行数；一步至多搬运 `row_limit` 行，启动与切换都不批量转移业务行。进程退出后用同一票据续跑已提交进度；目标盘暂时拒写或进程在一步中退出，用同一票据重试即可。没有新的源库变更且磁盘可用时，反复推进必然收敛到 `ready=True`。两步之间旧接口照常读写、领取、确认、回收和结束装载。
+- `activate_relocation(ticket)`：在切换点持源库写锁重新判断目标是否接齐。落后就返回 `None` 且源库继续服务，可继续 `step_relocation` 追平后再激活；即使 KV、事件与变更水位都没变，只要目标漏了确认、领取完成或其他任何已提交状态，激活就会暂缓。成功激活返回目标绝对路径，源文件与目标文件都保留，供运维下线旧盘。未知票据抛 `KeyError`，真实 SQLite/文件错误照常抛给调用方。
+
+搬迁保留目标的全部语义：旧值、事件空洞与事务分组（`commit_tail`）、日志已回收为空时的历史水位、活动装载及其票据、全部消费者确认、并行领取/完成与原有时钟期限、观察票据及其冲突状态。回滚的业务事务对源库和目标库都不留痕迹。切换提交后若调用方没收到返回（进程失联），重开即已使用目标库，对同一票据再激活仍返回同一路径，不会回退到旧库；发布前失败则主库不变，源库仍可写入，再次追平后才能激活。已激活或未知票据不能再 `step_relocation`（抛 `KeyError`）。
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from changefeed import ChangeFeed
+
+with TemporaryDirectory() as tmp:
+    tmp = Path(tmp)
+    source = tmp / "old-disk" / "state.db"
+    control = tmp / "control.db"          # 放在不会被迁走的位置
+    target = tmp / "new-disk" / "state.db"
+    source.parent.mkdir(); target.parent.mkdir()
+
+    feed = ChangeFeed(source)             # 既有的旧库照常创建/服务
+    feed.register("audit")
+    feed.put("route/a", b"A")
+
+    # 首次启用：短暂停掉旧客户端后，所有进程都改用 managed 重开。
+    managed = ChangeFeed.managed(control, source=source)
+    ticket = managed.start_relocation(target)
+
+    # 分批推进；期间业务始终落在源库，目标盘不可用也不影响写入。
+    while True:
+        moved, ready = managed.step_relocation(ticket, row_limit=64)
+        if ready:
+            break
+
+    # 运维在追平期间又产生了确认：激活会因为目标尚未接齐而暂缓。
+    feed.acknowledge("audit", 1)
+    assert managed.activate_relocation(ticket) is None
+    assert managed.active_path() == str(source.resolve())   # 仍是源库服务
+
+    # 继续把新提交的状态搬过去，再次激活。
+    while True:
+        _, ready = managed.step_relocation(ticket)
+        if ready:
+            break
+    new_primary = managed.activate_relocation(ticket)
+    assert new_primary == str(target.resolve())
+
+    # 切换前已经打开的对象也只会访问新主库；旧路径不会被重建为空库。
+    assert managed.get("route/a") == b"A"
+    assert managed.active_path() == str(target.resolve())
+
+    # 确认无误后运维才能卸下旧盘（删除源文件后旧对象继续在新库工作）。
+    for suffix in ("", "-wal", "-shm"):
+        stale = Path(str(source) + suffix)
+        if stale.exists():
+            stale.unlink()
+    assert managed.put("route/b", b"B") == 2
+    assert ChangeFeed.managed(control).get("route/b") == b"B"
+```
+
 Python 3.9+，仅标准库。样例使用临时数据库。运行：python3 -m unittest discover -s tests -v；python3 demo.py。

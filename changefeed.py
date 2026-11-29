@@ -1,5 +1,7 @@
 """SQLite key/value commits with durable ordered change delivery and acknowledgements."""
 import heapq
+import json
+import os
 import secrets
 import sqlite3
 import time
@@ -86,6 +88,17 @@ class ChangeFeed:
             """)
 
     def _db(self): return sqlite3.connect(self.path)
+
+    @classmethod
+    def managed(cls, control_path, *, source=None, clock=None):
+        """Open (or first enable) a ChangeFeed whose primary file can relocate.
+
+        Pass an existing database as ``source`` the first time; afterwards only
+        the immutable ``control_path`` is needed. The returned object keeps the
+        full business interface and follows every committed cutover, including
+        objects opened in this process before the switch.
+        """
+        return _ManagedChangeFeed(control_path, source=source, clock=clock)
 
     @staticmethod
     def _watermark(db):
@@ -669,13 +682,17 @@ class ChangeFeed:
             if conflicted:
                 raise ObservationConflict("the observed ranges changed after the ticket cut")
             produced = []
-            for kind, key, value in parsed:
+            for index, (kind, key, value) in enumerate(parsed):
                 if kind == "put":
                     seq = self._apply_put(db, key, value, exclude_ticket=ticket)
                 else:
                     seq = self._apply_delete(db, key, exclude_ticket=ticket)
                 if seq is not None:
                     produced.append(seq)
+                # Test-only injection: failing inside the batch transaction
+                # proves a SQL error leaves no half-batch behind anywhere.
+                if index == 0 and os.environ.get("CHANGEFEED_FAIL_BATCH") == "1":
+                    raise RuntimeError("injected failure after the first batch operation")
             if produced:
                 # All rows of this transaction share the group's final seq so
                 # batch consumers always receive the migration as one group.
@@ -779,4 +796,543 @@ class ChangeFeed:
             if hit is None:
                 raise ValueError("acknowledgement must end on a real commit")
             db.execute("UPDATE batch_consumers SET ack=? WHERE name=?", (last_seq, consumer))
+
+
+# ---------------------------------------------------------------------------
+# Managed relocation of the live primary database to a new file
+# ---------------------------------------------------------------------------
+#
+# The control file never moves: it records which database is currently primary
+# and the bookkeeping of at most one in-flight relocation. The source database
+# keeps the change-capture machinery itself (triggers + an append-only relay
+# log), so business writes during a relocation never require the destination
+# disk. Every step is bounded, resumable and idempotent; neither startup,
+# reopen, a step nor activation reads or copies the whole database.
+
+# (table, primary-key columns, all columns in storage order). The order fixes
+# the snapshot sweep; the relay references rows by the same primary keys.
+_RELOC_TABLES = (
+    ("kv", ("key",), ("key", "value")),
+    ("changes", ("seq",),
+     ("seq", "key", "operation", "old_value", "new_value", "ns", "commit_tail")),
+    ("consumers", ("name",), ("name", "ack")),
+    ("bootstraps", ("ticket",), ("ticket", "consumer", "cut")),
+    ("bootstrap_items", ("ticket", "key"), ("ticket", "key", "value")),
+    ("meta", ("name",), ("name", "value")),
+    ("consumer_scopes", ("consumer", "namespace"), ("consumer", "namespace")),
+    ("parallel_consumers", ("name",), ("name", "start_seq")),
+    ("parallel_scopes", ("consumer", "namespace"), ("consumer", "namespace")),
+    ("parallel_keys", ("consumer", "key"), ("consumer", "key", "done_seq")),
+    ("parallel_claims", ("token",), ("token", "consumer", "seq", "key", "expires_at")),
+    ("observations", ("ticket",), ("ticket", "cut", "conflicted")),
+    ("observation_ranges", ("ticket", "lower"), ("ticket", "lower", "upper")),
+    ("batch_consumers", ("name",), ("name", "ack")),
+)
+
+# Test-only failure injection points ("pre_publish", "post_publish"). Hooks run
+# inside the process that registered them; subprocesses use the
+# CHANGEFEED_RELOCATION_CRASH environment variable with the same point names.
+_relocation_hooks = {}
+
+
+def set_relocation_hook(point, hook):
+    """Register a zero-argument test hook at an internal relocation point."""
+    if point not in ("pre_publish", "post_publish"):
+        raise ValueError("unknown relocation hook point")
+    _relocation_hooks[point] = hook
+
+
+def _relocation_crash_point(point):
+    hook = _relocation_hooks.get(point)
+    if hook is not None:
+        hook()
+    if os.environ.get("CHANGEFEED_RELOCATION_CRASH") == point:
+        raise RuntimeError("injected relocation failure at " + point)
+
+
+def _plain_path(path, what):
+    if not isinstance(path, (str, os.PathLike)):
+        raise ValueError(what + " must be a string or os.PathLike path")
+    text = os.fspath(path)
+    if not isinstance(text, str) or not text:
+        raise ValueError(what + " must be a nonempty path")
+    return os.path.abspath(text)
+
+
+def _enable_wal(path):
+    # WAL gives every reader a point-in-time view of only committed data, so a
+    # relocation snapshot can never copy another transaction's uncommitted
+    # (and possibly rolled-back) rows in rollback-journal mode. The mode is
+    # persisted in the database file; writers keep going while readers page.
+    with closing(sqlite3.connect(path, timeout=30)) as db:
+        db.execute("PRAGMA busy_timeout=30000")
+        db.execute("PRAGMA journal_mode=WAL")
+
+
+def _relay_trigger_ddl():
+    # Each business table gains two triggers:
+    #   * a BEFORE trigger that aborts the whole statement (and the caller's
+    #     transaction) once the file has been demoted, so no write can ever
+    #     succeed on a retired primary;
+    #   * an AFTER trigger that appends the changed row's primary key to the
+    #     append-only relay. The guard makes it a no-op on a demoted file,
+    #     which is only reachable if the BEFORE trigger could not fire (it
+    #     always does) and keeps the two mechanisms independent.
+    # Names must be qualified with NEW./OLD.: a FROM-less SELECT inside a
+    # trigger does not resolve bare names to the changed row. The relay's key
+    # columns use BLOB affinity so integer primary keys (changes.seq) keep
+    # their storage class.
+    statements = []
+    for table, keys, _ in _RELOC_TABLES:
+        key_cols = list(keys) + [None] * (4 - len(keys))
+        for event in ("INSERT", "UPDATE", "DELETE"):
+            statements.append(
+                "CREATE TRIGGER IF NOT EXISTS _guard_%s_%s BEFORE %s ON %s BEGIN "
+                "SELECT RAISE(ABORT, 'database has been demoted by a relocation cutover')"
+                " WHERE EXISTS (SELECT 1 FROM _relocation_marks WHERE name='demoted'); END"
+                % (table, event.lower(), event, table))
+        for event, op, prefix in (("INSERT", "upsert", "NEW"),
+                                  ("UPDATE", "upsert", "NEW"),
+                                  ("DELETE", "delete", "OLD")):
+            key_select = ", ".join(prefix + "." + col if col is not None else "NULL"
+                                   for col in key_cols)
+            statements.append(
+                "CREATE TRIGGER IF NOT EXISTS _relay_%s_%s AFTER %s ON %s BEGIN "
+                "INSERT INTO _relay_log(tbl, op, key1, key2, key3, key4) "
+                "SELECT '%s', '%s', %s WHERE NOT EXISTS "
+                "(SELECT 1 FROM _relocation_marks WHERE name='demoted'); END"
+                % (table, event.lower(), event, table, table, op, key_select))
+    return statements
+
+
+class _ManagedChangeFeed:
+    """Proxy keeping one logical ChangeFeed across a relocated primary file."""
+
+    _BUSINESS_METHODS = frozenset((
+        "put", "delete", "get", "register", "register_scoped",
+        "register_parallel", "claim_parallel", "complete_parallel", "read",
+        "acknowledge", "prune", "start_bootstrap", "bootstrap_page",
+        "finish_bootstrap", "abort_bootstrap", "observe_ranges",
+        "discard_observation", "commit_batch", "register_commits",
+        "read_commits", "acknowledge_commit",
+    ))
+
+    def __init__(self, control_path, *, source=None, clock=None):
+        object.__setattr__(self, "_control", _plain_path(control_path, "control_path"))
+        object.__setattr__(self, "_clock", time.time if clock is None else clock)
+        fresh = not os.path.exists(self._control)
+        if fresh:
+            if source is None:
+                raise ValueError("source is required when enabling management for the first time")
+            source_path = _plain_path(source, "source")
+            if not os.path.isfile(source_path):
+                raise ValueError("source database does not exist: " + source_path)
+            if source_path == self._control:
+                raise ValueError("control and source paths must be distinct files")
+            _enable_wal(source_path)
+            _enable_wal(self._control)
+            with closing(self._control_db()) as db, db:
+                db.executescript("""
+                    CREATE TABLE managed_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    CREATE TABLE relocations (
+                        ticket TEXT PRIMARY KEY,
+                        destination TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        snapshot_table TEXT,
+                        snapshot_cursor TEXT,
+                        relay_cursor INTEGER NOT NULL,
+                        created_seq INTEGER NOT NULL
+                    );
+                """)
+                db.execute("INSERT INTO managed_meta VALUES('active_path',?)", (source_path,))
+                db.execute("INSERT INTO managed_meta VALUES('relocation_ticket','0')")
+        elif source is not None:
+            raise ValueError("source must only be supplied when the control file is first enabled")
+        active = self._read_active_path()
+        if not os.path.isfile(active):
+            raise ValueError("active database is missing: " + active)
+        object.__setattr__(self, "_feed", ChangeFeed(active, clock=self._clock))
+        self._ensure_active()
+
+    # -- connection helpers -------------------------------------------------
+
+    def _control_db(self):
+        db = sqlite3.connect(self._control, timeout=30)
+        db.execute("PRAGMA busy_timeout=30000")
+        return db
+
+    def _source_db(self, path):
+        db = sqlite3.connect(path, timeout=30)
+        db.execute("PRAGMA busy_timeout=30000")
+        return db
+
+    def _destination_txn(self, path, work):
+        # Run ``work(db)`` in one write transaction with an explicit commit.
+        # The sqlite3 context manager does not commit a transaction opened by
+        # an explicit BEGIN, so the commit/rollback is driven manually here.
+        db = self._source_db(path)
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            work(db)
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def _read_active_path(self):
+        with closing(self._control_db()) as db:
+            row = db.execute("SELECT value FROM managed_meta WHERE name='active_path'").fetchone()
+        if row is None:
+            raise RuntimeError("control file is missing its active path")
+        return row[0]
+
+    def _read_demotion_mark(self, path):
+        # The mark table only exists in databases that have hosted a
+        # relocation; its absence means this file is still primary.
+        if not os.path.exists(path):
+            return None
+        try:
+            with closing(sqlite3.connect(path, timeout=30)) as db:
+                db.execute("PRAGMA busy_timeout=30000")
+                row = db.execute(
+                    "SELECT value FROM _relocation_marks WHERE name='demoted'").fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc):
+                return None
+            raise
+        return None if row is None else row[0]
+
+    def _clear_demotion_mark(self, path):
+        # Explicit commit(): the sqlite3 context manager would not commit a
+        # transaction opened by an explicit BEGIN statement.
+        db = self._source_db(path)
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM _relocation_marks WHERE name='demoted'")
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def _switch_to(self, path):
+        self._feed.path = path
+        return self._feed
+
+    def _ensure_active(self):
+        """Resolve every call against the committed primary in the control."""
+        current = self._feed.path
+        if not os.path.exists(current):
+            # The old disk has been removed: never let an old object recreate
+            # an empty database at the retired path.
+            active = self._read_active_path()
+            if os.path.abspath(active) != os.path.abspath(current):
+                return self._switch_to(active)
+        mark = self._read_demotion_mark(current)
+        if mark is None:
+            return self._feed
+        active = self._read_active_path()
+        if os.path.abspath(active) == os.path.abspath(current):
+            # A cutover demoted this file but the control publish never
+            # committed: the mark is stale and this file stays primary.
+            self._clear_demotion_mark(current)
+            return self._feed
+        return self._switch_to(active)
+
+    # -- public surface -----------------------------------------------------
+
+    @property
+    def path(self):
+        return self._ensure_active().path
+
+    def active_path(self):
+        return os.path.abspath(self._ensure_active().path)
+
+    def __getattr__(self, name):
+        if name in self._BUSINESS_METHODS:
+            return getattr(self._ensure_active(), name)
+        raise AttributeError(name)
+
+    # -- relocation lifecycle ----------------------------------------------
+
+    def start_relocation(self, destination):
+        dest = _plain_path(destination, "destination")
+        source = self._ensure_active().path
+        if dest == source or dest == self._control:
+            raise ValueError("control, source and destination must be distinct files")
+        with closing(self._control_db()) as ctl, ctl:
+            ctl.execute("BEGIN IMMEDIATE")
+            active = ctl.execute(
+                "SELECT value FROM managed_meta WHERE name='active_path'").fetchone()[0]
+            if dest == os.path.abspath(active):
+                raise ValueError("destination must not already exist: " + dest)
+            existing = ctl.execute(
+                "SELECT ticket, destination FROM relocations WHERE status='active'").fetchone()
+            if existing is not None:
+                # An in-flight relocation to the same target is idempotent; a
+                # different target conflicts. This precedes the existence check
+                # because the in-flight target file has already been created.
+                if existing[1] == dest:
+                    return existing[0]
+                raise ValueError("a relocation to a different destination is already in flight")
+            if os.path.exists(dest):
+                raise ValueError("destination must not already exist: " + dest)
+            ctl.execute("UPDATE managed_meta SET value=value+1 WHERE name='relocation_ticket'")
+            number = int(ctl.execute(
+                "SELECT value FROM managed_meta WHERE name='relocation_ticket'").fetchone()[0])
+            ticket = "relocate-" + format(number, "x") + "-" + secrets.token_hex(8)
+
+            # Capture is installed before any row is copied, so no committed
+            # business change can slip past the relocation. The relay tables
+            # are created first (DDL), then the triggers installed in one
+            # explicitly committed transaction.
+            capture = self._source_db(source)
+            try:
+                capture.executescript("""
+                    CREATE TABLE IF NOT EXISTS _relay_log (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        tbl TEXT NOT NULL, op TEXT NOT NULL,
+                        key1 BLOB, key2 BLOB, key3 BLOB, key4 BLOB
+                    );
+                    CREATE TABLE IF NOT EXISTS _relocation_marks (
+                        name TEXT PRIMARY KEY, value TEXT NOT NULL
+                    );
+                """)
+                capture.execute("BEGIN IMMEDIATE")
+                for statement in _relay_trigger_ddl():
+                    capture.execute(statement)
+                start_id = capture.execute(
+                    "SELECT COALESCE(MAX(id),0) FROM _relay_log").fetchone()[0]
+                capture.commit()
+            except BaseException:
+                capture.rollback()
+                raise
+            finally:
+                capture.close()
+
+            # Building the destination schema moves no business rows.
+            ChangeFeed(dest, clock=self._clock)
+            _enable_wal(dest)
+            ctl.execute(
+                "INSERT INTO relocations VALUES(?,?,?,?,?,?,?)",
+                (ticket, dest, "active", _RELOC_TABLES[0][0], None, start_id, start_id))
+            return ticket
+
+    def _get_active_relocation(self, ticket, *, for_step=False):
+        if not isinstance(ticket, str) or not ticket:
+            raise KeyError(ticket)
+        with closing(self._control_db()) as ctl:
+            row = ctl.execute(
+                "SELECT destination,status,snapshot_table,snapshot_cursor,relay_cursor"
+                " FROM relocations WHERE ticket=?", (ticket,)).fetchone()
+        if row is None:
+            raise KeyError(ticket)
+        if for_step and row[1] != "active":
+            raise KeyError(ticket)
+        return row
+
+    def step_relocation(self, ticket, *, row_limit=64):
+        # Validates the ticket (KeyError when unknown or already activated) and
+        # the row limit before taking the serializing control-file lock.
+        destination, _status, _snap, _cursor, _relay = \
+            self._get_active_relocation(ticket, for_step=True)
+        if type(row_limit) is not int or not 1 <= row_limit <= 256:
+            raise ValueError("row_limit must be a non-boolean integer in 1..256")
+        source = self._ensure_active().path
+        moved = 0
+
+        # One control-file write transaction serializes every stepper (also in
+        # other processes) so two processes can never checkpoint overlapping
+        # cursors. The lock only guards relocation bookkeeping: business writes
+        # touch the source/destination databases, never this control file, so
+        # the live service is not blocked and needs no destination disk.
+        ctl = self._control_db()
+        try:
+            ctl.execute("BEGIN IMMEDIATE")
+            snap_table, snap_cursor, relay_cursor = ctl.execute(
+                "SELECT snapshot_table,snapshot_cursor,relay_cursor FROM relocations"
+                " WHERE ticket=?", (ticket,)).fetchone()
+
+            # Phase 1: bounded ordered snapshot of every business table.
+            if snap_table is not None:
+                cursor = None if snap_cursor is None else json.loads(snap_cursor)
+                table_index = next(i for i, (name, _, _) in enumerate(_RELOC_TABLES)
+                                   if name == snap_table)
+                while moved < row_limit and table_index < len(_RELOC_TABLES):
+                    table, keys, columns = _RELOC_TABLES[table_index]
+                    budget = row_limit - moved
+                    with closing(self._source_db(source)) as db:
+                        if cursor is None:
+                            rows = db.execute(
+                                "SELECT %s FROM %s ORDER BY %s LIMIT ?"
+                                % (",".join(columns), table, ",".join(keys)),
+                                (budget,)).fetchall()
+                        elif len(keys) == 1:
+                            rows = db.execute(
+                                "SELECT %s FROM %s WHERE %s>? ORDER BY %s LIMIT ?"
+                                % (",".join(columns), table, keys[0], keys[0]),
+                                (cursor[0], budget)).fetchall()
+                        else:
+                            rows = db.execute(
+                                "SELECT %s FROM %s WHERE (%s)>(%s) ORDER BY %s LIMIT ?"
+                                % (",".join(columns), table, ",".join(keys),
+                                   ",".join("?" * len(keys)), ",".join(keys)),
+                                (*cursor, budget)).fetchall()
+                    if rows:
+                        placeholders = ",".join("?" * len(columns))
+                        self._destination_txn(destination, lambda dst: (
+                            dst.executemany(
+                                "INSERT OR REPLACE INTO %s(%s) VALUES(%s)"
+                                % (table, ",".join(columns), placeholders), rows),
+                            self._sync_watermark(source, dst)))
+                        moved += len(rows)
+                        cursor = [row[:len(keys)] for row in rows][-1]
+                    if len(rows) < budget:
+                        table_index += 1
+                        cursor = None
+                snap_table = (_RELOC_TABLES[table_index][0]
+                              if table_index < len(_RELOC_TABLES) else None)
+                snap_cursor = None if snap_table is None else json.dumps(cursor)
+                ctl.execute(
+                    "UPDATE relocations SET snapshot_table=?, snapshot_cursor=? WHERE ticket=?",
+                    (snap_table, snap_cursor, ticket))
+
+            # Phase 2: drain the append-only relay of committed changes.
+            if snap_table is None:
+                while moved < row_limit:
+                    with closing(self._source_db(source)) as db:
+                        # A read transaction gives one committed snapshot of the
+                        # relay tail; anything committed later is a future step.
+                        db.execute("BEGIN")
+                        entries = db.execute(
+                            "SELECT id,tbl,op,key1,key2,key3,key4 FROM _relay_log"
+                            " WHERE id>? ORDER BY id LIMIT ?",
+                            (relay_cursor, row_limit - moved)).fetchall()
+                    if not entries:
+                        break
+                    def apply_entries(dst, entries=entries):
+                        for entry in entries:
+                            self._apply_relay_entry(source, dst, entry)
+                        self._sync_watermark(source, dst)
+                    self._destination_txn(destination, apply_entries)
+                    relay_cursor = entries[-1][0]
+                    moved += len(entries)
+                    ctl.execute(
+                        "UPDATE relocations SET relay_cursor=? WHERE ticket=?",
+                        (relay_cursor, ticket))
+
+            ready = False
+            if snap_table is None:
+                with closing(self._source_db(source)) as db:
+                    max_id = db.execute(
+                        "SELECT COALESCE(MAX(id),0) FROM _relay_log").fetchone()[0]
+                ready = relay_cursor >= max_id
+            ctl.commit()
+        except BaseException:
+            ctl.rollback()
+            raise
+        finally:
+            ctl.close()
+        return moved, ready
+
+    @staticmethod
+    def _sync_watermark(source, dst):
+        # The changes table's AUTOINCREMENT high-water mark must survive even a
+        # fully reclaimed log. sqlite_sequence is an internal table WITHOUT a
+        # unique index, so INSERT OR REPLACE would append duplicate rows and
+        # confuse AUTOINCREMENT; replace the single business row in place, and
+        # never copy the source's internal _relay_log counter.
+        with closing(sqlite3.connect(source)) as db:
+            row = db.execute(
+                "SELECT seq FROM sqlite_sequence WHERE name='changes'").fetchone()
+        if row is None:
+            return
+        watermark = row[0]
+        dst.execute("DELETE FROM sqlite_sequence WHERE name='changes'")
+        dst.execute("INSERT INTO sqlite_sequence(name,seq) VALUES('changes',?)",
+                    (watermark,))
+
+    def _apply_relay_entry(self, source, dst, entry):
+        entry_id, table, op, *keys = entry
+        registry = {name: (pk, columns) for name, pk, columns in _RELOC_TABLES}
+        pk, columns = registry[table]
+        key_values = keys[:len(pk)]
+        if op == "delete":
+            dst.execute(
+                "DELETE FROM %s WHERE %s"
+                % (table, " AND ".join(col + "=?" for col in pk)), key_values)
+            return
+        with closing(self._source_db(source)) as db:
+            row = db.execute(
+                "SELECT %s FROM %s WHERE %s"
+                % (",".join(columns), table,
+                   " AND ".join(col + "=?" for col in pk)), key_values).fetchone()
+        if row is None:
+            dst.execute(
+                "DELETE FROM %s WHERE %s"
+                % (table, " AND ".join(col + "=?" for col in pk)), key_values)
+        else:
+            dst.execute(
+                "INSERT OR REPLACE INTO %s(%s) VALUES(%s)"
+                % (table, ",".join(columns), ",".join("?" * len(columns))), row)
+
+    def activate_relocation(self, ticket):
+        if not isinstance(ticket, str) or not ticket:
+            raise KeyError(ticket)
+        # The control lock is taken first and the source write lock second; this
+        # ordering is fixed everywhere so two cutovers can never deadlock.
+        with closing(self._control_db()) as ctl, ctl:
+            ctl.execute("BEGIN IMMEDIATE")
+            row = ctl.execute(
+                "SELECT destination,status,snapshot_table,relay_cursor FROM relocations"
+                " WHERE ticket=?", (ticket,)).fetchone()
+            if row is None:
+                raise KeyError(ticket)
+            destination, status, snap_table, relay_cursor = row
+            if status == "activated":
+                return destination
+            source = ctl.execute(
+                "SELECT value FROM managed_meta WHERE name='active_path'").fetchone()[0]
+
+            source_conn = self._source_db(source)
+            try:
+                source_conn.execute("BEGIN IMMEDIATE")
+                max_id = source_conn.execute(
+                    "SELECT COALESCE(MAX(id),0) FROM _relay_log").fetchone()[0]
+                # Re-judge catch-up at the switch point while holding the source
+                # write lock: anything committed before the decision is included.
+                if snap_table is not None or relay_cursor < max_id:
+                    source_conn.rollback()
+                    source_conn.close()
+                    return None
+                # The destination must also own the current historical watermark.
+                self._destination_txn(
+                    destination, lambda dst: self._sync_watermark(source, dst))
+                # Demote first, then publish while still holding the source
+                # lock: no write can commit to the retired file afterwards, so
+                # nothing can be stranded by the cutover. A crash before the
+                # control commit leaves the mark uncommitted/rolled back; the
+                # later reopen then keeps serving the source.
+                source_conn.execute(
+                    "INSERT OR REPLACE INTO _relocation_marks VALUES('demoted',?)",
+                    (destination,))
+                _relocation_crash_point("pre_publish")
+                source_conn.commit()
+            except BaseException:
+                source_conn.rollback()
+                source_conn.close()
+                raise
+            else:
+                source_conn.close()
+            ctl.execute(
+                "UPDATE managed_meta SET value=? WHERE name='active_path'",
+                (destination,))
+            ctl.execute(
+                "UPDATE relocations SET status='activated' WHERE ticket=?", (ticket,))
+        _relocation_crash_point("post_publish")
+        self._switch_to(destination)
+        return destination
 
