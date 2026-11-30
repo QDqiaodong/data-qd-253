@@ -192,6 +192,64 @@ with TemporaryDirectory() as tmp:
     assert [e["seq"] for e in resumed.read("index")] == [4, 5]
 ```
 
+## 冷热分层（tiered storage，热预算 + 本地冷归档）
+
+审计类订阅可能整天不确认，积压里最占空间的是事件保存的旧值、新值。`ChangeFeed.tiered(path, *, cold_dir=None, hot_bytes=None, clock=None)` 给留在快盘（主库）上的**保留事件值载荷**设一个硬字节预算，把较早的整组积压迁到另一块本地盘的冷归档目录。租约期限、序号、KV、事件身份与订阅状态始终由主库管理，只有 `old`/`new` 的原始字节会离开快盘；当前 KV、装载快照与 SQLite 页开销都不计入预算，`None` 计零，同一值在不同事件/字段中分别计费。
+
+首次启用需运维短暂停掉原客户端，提供一个本地冷归档目录和 `1` 至 `64*1024*1024` 之间的**非布尔整数** `hot_bytes`；`path` 与 `cold_dir` 接受字符串或 `os.PathLike`，冷目录启用后以固定绝对路径记入主库。可新建主库，也可在现存独立主库上启用：现存保留事件先按热数据计费，已超预算时抛 `ValueError` 且原库照常可用。之后重开只需 `ChangeFeed.tiered(path)`（可再带 `clock`）；显式传入与原配置不一致的目录或预算抛 `ValueError`。冷盘离线时仍可重开，已启用的冷归档缺失时**不会**自动重建为空。分层库必须用 `tiered` 打开，普通 `ChangeFeed(path)` 会抛 `ValueError` 以防绕过约束；未启用分层的普通库行为完全不变。分层部署与在线搬迁互斥：分层库不能作为 `managed` 的源库。
+
+- **写入与迁冷**：`put`、`delete`、`commit_batch` 都遵守预算。单次提交的载荷合计单独超过预算时抛公开的 `LogCommitTooLarge`，无半批、票据仍可重试。否则先在热层为本次提交留足空间：空间不足时从最早的、仍带热载荷的旧提交组开始，把该组**尚保留的整组事件载荷**一起迁冷，够了即停；新提交永远留在热层，预算刚好够时不迁冷。先前已合法回收的行不参与计费也不会重现，写入不隐式确认或回收任何事件，全无变化的操作不需要冷盘。
+- **原子性**：新提交与它触发的迁冷对调用者作为一个结果生效。冷盘不可写或无法持久化时，需要迁冷的操作抛公开的 `ColdStorageUnavailable`，失败后 KV、事件、归档引用、字节数、提交水位与观察票据都与调用前相同；冷盘上未被引用的临时数据可留给后续回收。条件批提交的票据、覆盖范围与冲突检查顺序保持不变，失败批次仍按原规则重试。
+- **冷盘离线时的读取与回收**：`read`、`read_commits`、`claim_parallel` 先按原确认位置、范围、装载上限、整组页容量与逐键领取规则在主库上确定本次交付的事件，再取字节。只要本次选中的事件有载荷无法从冷层取得，整次调用抛 `ColdStorageUnavailable`——即使同页还有热事件，也不返回半页、半组、空结果或跳过旧事件；失败的领取不创建任何有效租约。仅选中热事件或本来无事件时，冷盘离线不影响结果；未被本次范围匹配的冷事件不会阻塞读取。`get`、装载快照与观察读取照常从主库取值。
+- **确认与回收**：确认、领取完成和 `prune` 只按原消费义务判断，即使涉及冷事件，也不等冷盘恢复；`prune` 返回实际回收的事件行数并更新引用与计费。整组订阅确认某组后，若逐事件订阅仍需要其中一条，只保住那一条的字节，其余行可先回收。`log_storage()` 返回 `(hot, cold)`，分别是仍受主库引用的两层事件载荷字节数，冷盘离线时也可调用。`collect_cold()` 供运维在冷盘恢复后回收已无引用的归档单元（含中断遗留的无引用载荷），返回本次释放的原始载荷字节数，可重复调用、不重复计算；冷盘不可用时抛 `ColdStorageUnavailable`，但主库已完成的回收仍然成立。
+- **崩溃与并发**：迁冷先把归档持久化到冷盘，再在主库事务里落引用；提交前终止则旧事件完整可读、新写入不出现，留下的无引用归档由 `collect_cold` 回收；提交已持久化但应答未返回时终止，恢复后新事件与旧冷事件都可读。独立进程可交错写入、读取与收集，成功读取的序号、分组与字节来自同一状态。
+
+```python
+import shutil
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from changefeed import ChangeFeed, ColdStorageUnavailable
+
+with TemporaryDirectory() as tmp:
+    tmp = Path(tmp)
+    db, cold_dir = tmp / "fast" / "state.db", tmp / "cold-archive"
+    db.parent.mkdir()
+    feed = ChangeFeed.tiered(db, cold_dir=cold_dir, hot_bytes=16)
+    feed.register_commits("index")
+    # 一次条件批提交让两个冷键成为同一提交组（整组一起迁冷）。
+    ticket, _, _ = feed.observe_ranges([("cold/", "cold0")])
+    feed.commit_batch(ticket, [("put", "cold/a", b"AAAA"),
+                               ("put", "cold/b", b"BBBB")])       # 8 字节
+    feed.put("hot/x", b"XXXX")                                 # 12 字节
+    feed.put("hot/x", b"YYYY")   # 4 旧 + 4 新：最早一组迁冷，热 12 / 冷 8
+    assert feed.log_storage() == (12, 8)
+
+    # 运维把冷盘暂时移走（维护）；分层库重开不依赖冷盘，也不会重建空归档。
+    moved = tmp / "cold-away"
+    shutil.move(str(cold_dir), str(moved))
+    offline = ChangeFeed.tiered(db)
+
+    # 不需要挪动积压的热操作继续工作。
+    assert offline.put("hot/y", b"WWWW") == 5
+    assert offline.get("hot/x") == b"YYYY"
+    assert offline.log_storage() == (16, 8)
+
+    # 需要冷字节的请求明确失败，调用方记住稍后重试，而不是拿到残缺结果。
+    try:
+        offline.read_commits("index", event_limit=1)
+    except ColdStorageUnavailable:
+        pass  # 索引进程据此区分“暂时读不到这批变更”而非“没有变更可读”
+
+    # 冷盘恢复后：读取自动取回完整字节，再由运维回收废弃归档。
+    shutil.move(str(moved), str(cold_dir))
+    back = ChangeFeed.tiered(db)
+    tail, events = back.read_commits("index", event_limit=1)[0]
+    assert [e["new"] for e in events] == [b"AAAA", b"BBBB"]
+    back.acknowledge_commit("index", tail)
+    back.prune()
+    back.collect_cold()                     # 冷盘恢复后安排一次即可，重复调用不重复计数
+```
+
 ## 在线搬迁主库（managed relocation）
 
 主库文件可以在 ChangeFeed 持续服务期间迁到另一块磁盘，全程由源库提供读写。控制文件放在不会被迁走的位置，记录当前主库路径与搬迁进度；业务进程始终用控制文件重开，切换后自动跟随新主库，不再访问旧路径，也不会在旧路径重建空库。

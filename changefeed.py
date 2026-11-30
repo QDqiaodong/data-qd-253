@@ -30,6 +30,50 @@ class ObservationConflict(ValueError):
     """Raised when a committed change touched an observed range after its cut."""
 
 
+class LogCommitTooLarge(Exception):
+    """The value payload of a single commit exceeds the configured hot budget."""
+
+
+class ColdStorageUnavailable(Exception):
+    """A request needs cold-tier payload bytes that the cold disk cannot serve."""
+
+
+# Test-only hooks around the durable boundaries of a cold-tier offload and the
+# middle of a cold read. Hooks run inside the registering process; subprocesses
+# use the CHANGEFEED_TIER_CRASH environment variable with the pre/post commit
+# point names, or CHANGEFEED_TIER_READ_GATE for a file-based read barrier.
+#   pre_commit: cold archive durable, primary transaction not yet committed;
+#   post_commit: primary commit durable, response not yet returned;
+#   cold_read: both read transactions are open and the bytes are fetched.
+_tier_hooks = {}
+
+
+def set_tier_hook(point, hook):
+    """Register a zero-argument test hook at an internal tiering boundary."""
+    if point not in ("pre_commit", "post_commit", "cold_read"):
+        raise ValueError("unknown tier hook point")
+    _tier_hooks[point] = hook
+
+
+def _tier_crash_point(point):
+    hook = _tier_hooks.get(point)
+    if hook is not None:
+        hook()
+    if point in ("pre_commit", "post_commit") \
+            and os.environ.get("CHANGEFEED_TIER_CRASH") == point:
+        raise RuntimeError("injected tier failure at " + point)
+    if point == "cold_read":
+        # Cross-process deterministic barrier: the reader announces readiness
+        # next to the gate file and waits until an operator (the test) removes
+        # the gate, holding its primary and cold read locks the whole time.
+        gate = os.environ.get("CHANGEFEED_TIER_READ_GATE")
+        if gate:
+            with open(gate + ".ready", "w"):
+                pass
+            while os.path.exists(gate):
+                time.sleep(0.02)
+
+
 class ChangeFeed:
     _MAX_BOOTSTRAPS = 4
     _MAX_SCOPES = 8
@@ -42,14 +86,17 @@ class ChangeFeed:
     _MAX_OBSERVE_ROWS = 256
     _MAX_KEY_BYTES = 256
     _MAX_VALUE_BYTES = 4096
+    _MIN_HOT_BYTES = 1
+    _MAX_HOT_BYTES = 64 * 1024 * 1024
 
-    def __init__(self, path, clock=None):
+    def __init__(self, path, clock=None, _allow_tiered=False):
         # ``clock`` is a zero-argument callable returning non-regressing
         # seconds. It is stored in the database file as absolute deadlines, so
         # every connection (including processes that reopen the database) must
         # share the same time base; the default is the system wall clock.
         self._clock = time.time if clock is None else clock
         self.path = str(path)
+        self._tiered = False
         with closing(sqlite3.connect(self.path)) as db, db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value BLOB NOT NULL);
@@ -66,6 +113,21 @@ class ChangeFeed:
                 CREATE TABLE IF NOT EXISTS observations (ticket TEXT PRIMARY KEY, cut INTEGER NOT NULL, conflicted INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS observation_ranges (ticket TEXT NOT NULL, lower TEXT NOT NULL, upper TEXT NOT NULL, PRIMARY KEY (ticket, lower)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS batch_consumers (name TEXT PRIMARY KEY, ack INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS tier_config (
+                    id INTEGER PRIMARY KEY CHECK(id=1),
+                    cold_dir TEXT NOT NULL,
+                    hot_bytes INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS cold_groups (
+                    group_tail INTEGER PRIMARY KEY,
+                    archive_id INTEGER NOT NULL,
+                    payload_bytes INTEGER NOT NULL,
+                    referenced_bytes INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS cold_row_bytes (
+                    seq INTEGER PRIMARY KEY,
+                    nbytes INTEGER NOT NULL
+                ) WITHOUT ROWID;
             """)
             # Databases written before scoped delivery gain the namespace column
             # in place; their old rows keep NULL and simply never match a scope.
@@ -85,7 +147,15 @@ class ChangeFeed:
                 CREATE INDEX IF NOT EXISTS parallel_claims_consumer_key ON parallel_claims(consumer, key);
                 CREATE INDEX IF NOT EXISTS parallel_claims_expires ON parallel_claims(expires_at);
                 CREATE INDEX IF NOT EXISTS observation_ranges_bounds ON observation_ranges(lower, upper);
+                CREATE INDEX IF NOT EXISTS cold_groups_archive ON cold_groups(archive_id);
             """)
+        # A tiered database must always come through ChangeFeed.tiered so the
+        # hot-budget and cold-disk contract can never be silently bypassed.
+        tiered = self._has_tier_config()
+        if tiered and not _allow_tiered:
+            raise ValueError(
+                "this database is tiered; open it with ChangeFeed.tiered(path)")
+        self._tiered = tiered
 
     def _db(self): return sqlite3.connect(self.path)
 
@@ -99,6 +169,391 @@ class ChangeFeed:
         objects opened in this process before the switch.
         """
         return _ManagedChangeFeed(control_path, source=source, clock=clock)
+
+    # ------------------------------------------------------------------
+    # Hot/cold tiered storage: retained event value payloads are spilled to a
+    # separate local archive database once their on-primary footprint crosses
+    # a fixed hot budget. All identity, sequence, KV, lease and subscription
+    # state stays in the primary; only old/new value bytes move.
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def tiered(cls, path, *, cold_dir=None, hot_bytes=None, clock=None):
+        """Open (or first enable) a ChangeFeed with a hot byte budget.
+
+        The first call supplies a local archive directory and a hot budget of
+        1..64 MiB; later reopenings pass only ``path`` (and optionally the
+        clock). The cold directory is pinned by its absolute path in the
+        primary and is never silently recreated when the cold disk is missing.
+        """
+        primary = _plain_path(path, "path")
+        feed = cls(primary, clock=clock, _allow_tiered=True)
+        with closing(feed._db()) as probe:
+            already_tiered = probe.execute(
+                "SELECT 1 FROM tier_config WHERE id=1").fetchone() is not None
+        if not already_tiered:
+            # Rollback-journal mode turns a collector's commit into a real
+            # synchronization point: it blocks until every read transaction that
+            # already selected the about-to-be-deleted bytes has finished, so
+            # collection never strands an in-flight, still-valid read.
+            with closing(feed._db()) as mode_db:
+                mode_db.execute("PRAGMA journal_mode=DELETE")
+        with closing(feed._db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT cold_dir, hot_bytes FROM tier_config WHERE id=1").fetchone()
+            if row is None:
+                if cold_dir is None or hot_bytes is None:
+                    raise ValueError(
+                        "cold_dir and hot_bytes are required when enabling tiering for the first time")
+                if type(hot_bytes) is bool or not isinstance(hot_bytes, int):
+                    raise ValueError("hot_bytes must be a non-boolean integer")
+                if not feed._MIN_HOT_BYTES <= hot_bytes <= feed._MAX_HOT_BYTES:
+                    raise ValueError(
+                        "hot_bytes must be between %d and %d"
+                        % (feed._MIN_HOT_BYTES, feed._MAX_HOT_BYTES))
+                cold_abs = _plain_path(cold_dir, "cold_dir")
+                # A managed source already carries relocation capture machinery;
+                # tiered stores are an independent deployment, never a source.
+                if db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='_relocation_marks'"
+                    ).fetchone() is not None or db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='_relay_log'"
+                    ).fetchone() is not None:
+                    raise ValueError("managed relocation databases cannot be enabled as tiered stores")
+                retained = feed._payload_sum(db)
+                if retained > hot_bytes:
+                    raise ValueError(
+                        "retained event payloads (%d bytes) already exceed the hot budget (%d bytes)"
+                        % (retained, hot_bytes))
+                # The archive is created while the cold disk is known good; an
+                # unavailable disk aborts the whole enablement, leaving the
+                # original database fully usable as a plain ChangeFeed.
+                feed._init_cold_archive(cold_abs)
+                db.execute("INSERT INTO tier_config(id,cold_dir,hot_bytes) VALUES(1,?,?)",
+                           (cold_abs, hot_bytes))
+                db.execute("INSERT OR IGNORE INTO meta(name,value) VALUES('hot_used',0)")
+                db.execute("UPDATE meta SET value=? WHERE name='hot_used'", (retained,))
+            else:
+                stored_dir, stored_budget = row
+                if cold_dir is not None and _plain_path(cold_dir, "cold_dir") != stored_dir:
+                    raise ValueError("cold_dir does not match the persisted tier configuration")
+                if hot_bytes is not None:
+                    if type(hot_bytes) is bool or not isinstance(hot_bytes, int) \
+                            or hot_bytes != stored_budget:
+                        raise ValueError("hot_bytes does not match the persisted tier configuration")
+                # The cold disk may be offline on reopen: the primary alone is
+                # enough to open, and the missing archive must not be recreated.
+        feed._tiered = True
+        return feed
+
+    @staticmethod
+    def _payload_len(value):
+        return 0 if value is None else len(value)
+
+    @staticmethod
+    def _payload_sum(db):
+        # Only the retained value bytes on the fast disk count; the KV table,
+        # bootstrap snapshots and SQLite page overhead are excluded.
+        row = db.execute(
+            "SELECT COALESCE(SUM(length(old_value)),0) + COALESCE(SUM(length(new_value)),0)"
+            " FROM changes").fetchone()
+        return int(row[0])
+
+    def _require_tiered(self):
+        if not getattr(self, "_tiered", False):
+            raise RuntimeError("tiered operation on a non-tiered ChangeFeed")
+
+    def _tier_settings(self, db):
+        row = db.execute("SELECT cold_dir, hot_bytes FROM tier_config WHERE id=1").fetchone()
+        if row is None:
+            raise RuntimeError("database is not tiered")
+        return row[0], row[1]
+
+    def _cold_archive_path(self, db):
+        cold_dir, _ = self._tier_settings(db)
+        return os.path.join(cold_dir, "cold-archive.db")
+
+    def _cold_connect(self, db):
+        # Every cold operation opens its own short-lived connection so the
+        # object is safe across processes and never holds an offline disk open.
+        archive = self._cold_archive_path(db)
+        if not os.path.isfile(archive):
+            # An enabled-but-missing archive is never rebuilt as an empty file:
+            # callers must retry after the operator restores the cold disk.
+            raise ColdStorageUnavailable("cold archive is missing: " + archive)
+        try:
+            cold = sqlite3.connect(archive, timeout=30)
+            cold.execute("PRAGMA busy_timeout=30000")
+            cold.execute("SELECT 1 FROM cold_payloads LIMIT 1")
+        except sqlite3.Error as exc:
+            raise ColdStorageUnavailable("cold storage is unavailable: " + str(exc)) from None
+        return cold
+
+    @staticmethod
+    def _init_cold_archive(cold_dir):
+        try:
+            os.makedirs(cold_dir, exist_ok=True)
+            archive = os.path.join(cold_dir, "cold-archive.db")
+            with closing(sqlite3.connect(archive, timeout=30)) as cold:
+                cold.execute("PRAGMA busy_timeout=30000")
+                # Rollback-journal (not WAL) mode: a collector that deletes an
+                # archive unit must wait at commit for every reader already
+                # serving its bytes, so collection can never strand a selected,
+                # still-referenced read.
+                cold.execute("PRAGMA journal_mode=DELETE")
+                cold.executescript("""
+                    CREATE TABLE IF NOT EXISTS cold_archives (
+                        archive_id INTEGER PRIMARY KEY,
+                        group_tail INTEGER NOT NULL,
+                        payload_bytes INTEGER NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS cold_payloads (
+                        archive_id INTEGER NOT NULL,
+                        seq INTEGER NOT NULL,
+                        old_value BLOB,
+                        new_value BLOB,
+                        PRIMARY KEY (archive_id, seq)
+                    ) WITHOUT ROWID;
+                """)
+        except OSError as exc:
+            raise ColdStorageUnavailable("cold storage cannot be created: " + str(exc)) from None
+        except sqlite3.Error:
+            raise ColdStorageUnavailable("cold storage cannot be created") from None
+
+    def _has_tier_config(self):
+        with closing(self._db()) as db:
+            return db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tier_config'").fetchone() is not None \
+                and db.execute("SELECT 1 FROM tier_config WHERE id=1").fetchone() is not None
+
+    def _hot_used(self, db):
+        row = db.execute("SELECT value FROM meta WHERE name='hot_used'").fetchone()
+        return 0 if row is None else int(row[0])
+
+    def _bump_hot_used(self, db, delta):
+        db.execute("INSERT OR IGNORE INTO meta(name,value) VALUES('hot_used',0)")
+        db.execute("UPDATE meta SET value=value+? WHERE name='hot_used'", (delta,))
+
+    def log_storage(self):
+        """Return ``(hot, cold)`` retained event payload bytes per tier."""
+        with closing(self._db()) as db:
+            db.execute("BEGIN")
+            if not self._has_tier_config():
+                return self._payload_sum(db), 0
+            hot = self._hot_used(db)
+            # Only bytes still referenced by retained rows are billed; archive
+            # units waiting for collect_cold keep their disk space but no longer
+            # count once prune released the last referencing row.
+            cold = db.execute(
+                "SELECT COALESCE(SUM(referenced_bytes),0) FROM cold_groups").fetchone()[0]
+            return int(hot), int(cold)
+
+    def _offload_group(self, db, group_tail, cold):
+        # Move the whole retained group's value payloads into the caller's open
+        # cold transaction and mark the group cold in the (still open) primary
+        # transaction. Neither side commits here, so a failure anywhere leaves
+        # both tiers exactly as they were before the write.
+        rows = db.execute(
+            "SELECT seq, old_value, new_value FROM changes"
+            " WHERE commit_tail=? OR (commit_tail IS NULL AND seq=?) ORDER BY seq",
+            (group_tail, group_tail)).fetchall()
+        if not rows:
+            return 0
+        payload_bytes = sum(self._payload_len(old) + self._payload_len(new)
+                            for _, old, new in rows)
+        archive_id = group_tail
+        # An archive with the same id can only be an orphan left by a process
+        # killed before the primary committed; overwrite it.
+        cold.execute("DELETE FROM cold_payloads WHERE archive_id=?", (archive_id,))
+        cold.execute("DELETE FROM cold_archives WHERE archive_id=?", (archive_id,))
+        cold.execute("INSERT INTO cold_archives VALUES(?,?,?)",
+                     (archive_id, group_tail, payload_bytes))
+        cold.executemany(
+            "INSERT INTO cold_payloads(archive_id,seq,old_value,new_value) VALUES(?,?,?,?)",
+            ((archive_id, seq, old, new) for seq, old, new in rows))
+        db.execute(
+            "INSERT OR REPLACE INTO cold_groups(group_tail,archive_id,payload_bytes,referenced_bytes)"
+            " VALUES(?,?,?,?)",
+            (group_tail, archive_id, payload_bytes, payload_bytes))
+        db.executemany(
+            "INSERT OR REPLACE INTO cold_row_bytes(seq,nbytes) VALUES(?,?)",
+            ((seq, self._payload_len(old) + self._payload_len(new))
+             for seq, old, new in rows))
+        db.execute(
+            "UPDATE changes SET old_value=NULL, new_value=NULL"
+            " WHERE commit_tail=? OR (commit_tail IS NULL AND seq=?)",
+            (group_tail, group_tail))
+        self._bump_hot_used(db, -payload_bytes)
+        return payload_bytes
+
+    def _enforce_hot_budget(self, db, new_payload_bytes):
+        # Called inside the primary write transaction after the new events are
+        # inserted. A single commit larger than the whole budget can never be
+        # served; otherwise whole oldest retained hot groups move cold until
+        # the new commit fits, and the new commit always stays hot.
+        _cold_dir, hot_bytes = self._tier_settings(db)
+        if new_payload_bytes > hot_bytes:
+            raise LogCommitTooLarge(
+                "commit payload of %d bytes exceeds the hot budget of %d bytes"
+                % (new_payload_bytes, hot_bytes))
+        current = self._hot_used(db) + new_payload_bytes
+        if current <= hot_bytes:
+            self._bump_hot_used(db, new_payload_bytes)
+            return
+        # Spilling is required, so this write cannot succeed without a writable
+        # cold disk. The cold write lock is taken while the primary write
+        # transaction is held; collect_cold takes its locks in the same order
+        # (primary first, cold second), so a collector can never remove an
+        # archive a concurrent spill is about to reference.
+        cold = self._cold_connect(db)
+        try:
+            try:
+                cold.execute("BEGIN IMMEDIATE")
+                while current > hot_bytes:
+                    # The oldest surviving change belongs to the oldest retained
+                    # group. Only groups still carrying hot payloads (no
+                    # cold_groups row) are eligible: already-cold groups hold no
+                    # hot bytes to free.
+                    row = db.execute(
+                        "SELECT COALESCE(c.commit_tail, c.seq) FROM changes c"
+                        " WHERE NOT EXISTS (SELECT 1 FROM cold_groups g"
+                        " WHERE g.group_tail=COALESCE(c.commit_tail,c.seq))"
+                        " ORDER BY c.seq LIMIT 1").fetchone()
+                    if row is None:
+                        raise ColdStorageUnavailable(
+                            "no retained hot group remains to free for the hot budget")
+                    group_tail = row[0]
+                    if group_tail >= self._watermark(db):
+                        # The new commit itself is the only candidate; it stays hot.
+                        raise ColdStorageUnavailable(
+                            "the cold tier is required but no older group can be moved")
+                    current -= self._offload_group(db, group_tail, cold)
+                cold.commit()
+            except sqlite3.Error:
+                cold.rollback()
+                raise ColdStorageUnavailable(
+                    "cold storage rejected the archive write") from None
+        except BaseException:
+            cold.close()
+            raise
+        cold.close()
+        # The cold bytes are durable; a crash from here on leaves a collectible
+        # orphan when the primary commit never lands, while a committed primary
+        # already carries every matching cold_groups reference.
+        _tier_crash_point("pre_commit")
+        self._bump_hot_used(db, new_payload_bytes)
+
+    def _load_cold_payloads(self, db, events):
+        # Fill ``old``/``new`` for the events whose groups are cold. Every cold
+        # group selected by this read must be fully servable: a missing archive
+        # or payload fails the whole call rather than returning a partial page.
+        by_tail = {}
+        for event in events:
+            tail = event.get("_group_tail")
+            if tail is not None and event["old"] is None and event["new"] is None:
+                # Hot groups keep their inline bytes; only NULL-marked rows can
+                # be cold, so an all-hot page never touches the cold disk.
+                by_tail.setdefault(tail, []).append(event)
+        if not by_tail:
+            return
+        # Defensive: a NULL inline value means the row must have a cold
+        # reference. Restrict the check to this read's groups so a local read
+        # never scans the whole retained backlog.
+        tails = tuple(by_tail)
+        placeholders = ",".join("?" * len(tails))
+        known = {r[0] for r in db.execute(
+            "SELECT group_tail FROM cold_groups WHERE group_tail IN (%s)" % placeholders,
+            tails)}
+        unknown = [tail for tail in by_tail if tail not in known]
+        if unknown:
+            raise ColdStorageUnavailable(
+                "cold reference missing for commit groups: " + ", ".join(map(str, sorted(unknown))))
+        cold = self._cold_connect(db)
+        try:
+            cold.execute("BEGIN")
+            for tail, group_events in by_tail.items():
+                archive = cold.execute(
+                    "SELECT archive_id FROM cold_archives WHERE group_tail=?", (tail,)).fetchone()
+                if archive is None:
+                    raise ColdStorageUnavailable(
+                        "cold archive for commit group %d is missing" % tail)
+                archive_id = archive[0]
+                rows = cold.execute(
+                    "SELECT seq, old_value, new_value FROM cold_payloads WHERE archive_id=?",
+                    (archive_id,)).fetchall()
+                payload = {seq: (old, new) for seq, old, new in rows}
+                for event in group_events:
+                    if event["seq"] not in payload:
+                        raise ColdStorageUnavailable(
+                            "cold payload for event %d is missing" % event["seq"])
+                    event["old"], event["new"] = payload[event["seq"]]
+            # Both the primary read transaction and this cold read transaction
+            # are still open: the deterministic barrier used by concurrency
+            # tests runs while every selected byte is genuinely in flight.
+            _tier_crash_point("cold_read")
+        finally:
+            cold.close()
+
+    def collect_cold(self):
+        """Release cold archive units that no primary change row references.
+
+        Returns the raw payload bytes freed in this call. Safe to run while
+        other processes read and write: the primary lock fixes the set of
+        unreferenced units, and a unit an in-flight reader is still serving
+        cannot have lost all of its references. Idempotent; repeat calls that
+        free nothing return zero.
+        """
+        self._require_tiered()
+        db = self._db()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            cold = self._cold_connect(db)
+            try:
+                # The primary write lock serializes against writers and prune;
+                # the cold lock then fixes the archive side of the decision.
+                # Because every spill holds its primary transaction from before
+                # its first cold write until its commit, no in-flight archive can
+                # appear unreferenced here: lock order is always primary, cold.
+                cold.execute("BEGIN IMMEDIATE")
+                dead = db.execute(
+                    "SELECT archive_id, payload_bytes FROM cold_groups WHERE referenced_bytes=0"
+                ).fetchall()
+                referenced_ids = tuple(r[0] for r in db.execute("SELECT archive_id FROM cold_groups"))
+                if referenced_ids:
+                    placeholders = ",".join("?" * len(referenced_ids))
+                    orphans = cold.execute(
+                        "SELECT archive_id, payload_bytes FROM cold_archives"
+                        " WHERE archive_id NOT IN (%s)" % placeholders,
+                        referenced_ids).fetchall()
+                else:
+                    orphans = cold.execute(
+                        "SELECT archive_id, payload_bytes FROM cold_archives").fetchall()
+                released = 0
+                for archive_id, payload_bytes in dead:
+                    cold.execute("DELETE FROM cold_payloads WHERE archive_id=?", (archive_id,))
+                    cold.execute("DELETE FROM cold_archives WHERE archive_id=?", (archive_id,))
+                    db.execute("DELETE FROM cold_groups WHERE archive_id=?", (archive_id,))
+                    released += int(payload_bytes)
+                # Orphans are archives written durably by a spill whose primary
+                # transaction never committed (a process killed at pre_commit),
+                # plus any stray bytes from an interrupted cold write.
+                for archive_id, payload_bytes in orphans:
+                    cold.execute("DELETE FROM cold_payloads WHERE archive_id=?", (archive_id,))
+                    cold.execute("DELETE FROM cold_archives WHERE archive_id=?", (archive_id,))
+                    released += int(payload_bytes)
+                cold.commit()
+                db.commit()
+            except BaseException:
+                cold.rollback()
+                raise
+            finally:
+                cold.close()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+        return released
 
     @staticmethod
     def _watermark(db):
@@ -180,14 +635,66 @@ class ChangeFeed:
 
     def put(self, key, value):
         if not isinstance(key, str) or not key or not isinstance(value, bytes): raise ValueError("expected nonempty key and bytes")
+        if self._tiered:
+            return self._tiered_put(key, value)
         with closing(self._db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             return self._apply_put(db, key, value)
 
+    def _tiered_put(self, key, value):
+        db = self._db()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            seq = self._apply_put(db, key, value)
+            if seq is None:
+                db.commit()  # no-op write: no payload, no cold disk needed
+                return None
+            added = self._new_payload_bytes(db, (seq,))
+            self._enforce_hot_budget(db, added)
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+        _tier_crash_point("post_commit")
+        return seq
+
     def delete(self, key):
+        if self._tiered:
+            return self._tiered_delete(key)
         with closing(self._db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             return self._apply_delete(db, key)
+
+    def _tiered_delete(self, key):
+        db = self._db()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            seq = self._apply_delete(db, key)
+            if seq is None:
+                db.commit()  # deleting a missing key creates no event
+                return None
+            added = self._new_payload_bytes(db, (seq,))
+            self._enforce_hot_budget(db, added)
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+        _tier_crash_point("post_commit")
+        return seq
+
+    @staticmethod
+    def _new_payload_bytes(db, seqs):
+        if not seqs:
+            return 0
+        placeholders = ",".join("?" * len(seqs))
+        row = db.execute(
+            "SELECT COALESCE(SUM(length(old_value)),0) + COALESCE(SUM(length(new_value)),0)"
+            " FROM changes WHERE seq IN (%s)" % placeholders, tuple(seqs)).fetchone()
+        return int(row[0])
 
     def get(self, key):
         with closing(self._db()) as db:
@@ -338,19 +845,38 @@ class ChangeFeed:
             candidates = candidates[:limit]
             if not candidates:
                 return ()
+            if self._tiered:
+                # Resolve every selected event's bytes before creating any
+                # lease: an unreadable cold group fails the claim and leaves no
+                # valid token behind.
+                pending = []
+                for seq, key in candidates:
+                    event = db.execute(
+                        "SELECT seq,key,operation,old_value,new_value,COALESCE(commit_tail,seq)"
+                        " FROM changes WHERE seq=?", (seq,)).fetchone()
+                    pending.append({"seq": event[0], "key": event[1], "operation": event[2],
+                                    "old": event[3], "new": event[4],
+                                    "_group_tail": event[5]})
+                self._load_cold_payloads(db, pending)
+                for event in pending:
+                    event.pop("_group_tail", None)
             db.execute("INSERT OR IGNORE INTO meta VALUES('claim_token',0)")
             results = []
-            for seq, key in candidates:
+            for index, (seq, key) in enumerate(candidates):
                 db.execute("UPDATE meta SET value=value+1 WHERE name='claim_token'")
                 number = db.execute("SELECT value FROM meta WHERE name='claim_token'").fetchone()[0]
                 token = "claim-" + format(number, "x") + "-" + secrets.token_hex(8)
                 db.execute("INSERT INTO parallel_claims VALUES(?,?,?,?,?)",
                            (token, consumer, seq, key, now + lease_seconds))
-                event = db.execute(
-                    "SELECT seq,key,operation,old_value,new_value FROM changes WHERE seq=?",
-                    (seq,)).fetchone()
-                results.append((token, {"seq": event[0], "key": event[1], "operation": event[2],
-                                        "old": event[3], "new": event[4]}))
+                if self._tiered:
+                    event_dict = pending[index]
+                else:
+                    event = db.execute(
+                        "SELECT seq,key,operation,old_value,new_value FROM changes WHERE seq=?",
+                        (seq,)).fetchone()
+                    event_dict = {"seq": event[0], "key": event[1], "operation": event[2],
+                                  "old": event[3], "new": event[4]}
+                results.append((token, event_dict))
             return tuple(results)
 
     def complete_parallel(self, consumer, token):
@@ -390,20 +916,34 @@ class ChangeFeed:
                 # prune keeps every matching row past the ack, so the legal gaps
                 # left by reclamation need no retention check on this path.
                 rows = db.execute(
-                    "SELECT c.seq,c.key,c.operation,c.old_value,c.new_value"
+                    "SELECT c.seq,c.key,c.operation,c.old_value,c.new_value,COALESCE(c.commit_tail,c.seq)"
                     " FROM consumer_scopes cs CROSS JOIN changes c ON c.ns=cs.namespace"
                     " WHERE cs.consumer=? AND c.seq>? ORDER BY c.seq LIMIT ?", (consumer, ack, limit))
-                return tuple({"seq":r[0],"key":r[1],"operation":r[2],"old":r[3],"new":r[4]} for r in rows)
-            bootstrap = db.execute("SELECT cut FROM bootstraps WHERE consumer=?", (consumer,)).fetchone()
-            oldest = db.execute("SELECT MIN(seq) FROM changes").fetchone()[0]
-            if oldest is not None and ack < oldest - 1:
-                raise RuntimeError("change log retention invariant violated")
-            columns = "SELECT seq,key,operation,old_value,new_value FROM changes WHERE seq>?"
-            if bootstrap is None:
-                rows = db.execute(columns + " ORDER BY seq LIMIT ?", (ack, limit))
+                events = tuple({"seq": r[0], "key": r[1], "operation": r[2],
+                                "old": r[3], "new": r[4], "_group_tail": r[5]} for r in rows)
             else:
-                rows = db.execute(columns + " AND seq<=? ORDER BY seq LIMIT ?", (ack, bootstrap[0], limit))
-            return tuple({"seq":r[0],"key":r[1],"operation":r[2],"old":r[3],"new":r[4]} for r in rows)
+                bootstrap = db.execute("SELECT cut FROM bootstraps WHERE consumer=?", (consumer,)).fetchone()
+                oldest = db.execute("SELECT MIN(seq) FROM changes").fetchone()[0]
+                if oldest is not None and ack < oldest - 1:
+                    raise RuntimeError("change log retention invariant violated")
+                columns = ("SELECT seq,key,operation,old_value,new_value,COALESCE(commit_tail,seq)"
+                           " FROM changes WHERE seq>?")
+                if bootstrap is None:
+                    rows = db.execute(columns + " ORDER BY seq LIMIT ?", (ack, limit))
+                else:
+                    rows = db.execute(columns + " AND seq<=? ORDER BY seq LIMIT ?",
+                                      (ack, bootstrap[0], limit))
+                events = tuple({"seq": r[0], "key": r[1], "operation": r[2],
+                                "old": r[3], "new": r[4], "_group_tail": r[5]} for r in rows)
+            if self._tiered:
+                # Selection (ack position, scope, limits) happens entirely on
+                # the primary; only afterwards are the chosen bytes fetched.
+                # One unreadable cold group fails the whole read, even when the
+                # same page also contains hot events.
+                self._load_cold_payloads(db, events)
+            for event in events:
+                event.pop("_group_tail", None)
+            return events
 
     def acknowledge(self, consumer, seq):
         with closing(self._db()) as db, db:
@@ -465,9 +1005,40 @@ class ChangeFeed:
             # groups; the smallest batch ack is therefore another global horizon.
             horizons = [h for h in (ack, cut, batch_ack) if h is not None]
             if horizons:
-                return db.execute("DELETE FROM changes WHERE seq<=? AND " + guard + " AND " + pguard,
-                                  (min(horizons),)).rowcount
-            return db.execute("DELETE FROM changes WHERE " + guard + " AND " + pguard).rowcount
+                condition = "seq<=? AND " + guard + " AND " + pguard
+                params = (min(horizons),)
+            else:
+                condition = guard + " AND " + pguard
+                params = ()
+            if self._tiered:
+                # Reclaim bookkeeping inside the same transaction: freed hot
+                # bytes leave the hot counter, and each pruned cold row drops
+                # its share of the archive's referenced bytes. Once the last
+                # referencing row of a group disappears, collect_cold may free
+                # the whole archive unit later; this never needs the cold disk.
+                freed_hot = db.execute(
+                    "SELECT COALESCE(SUM(length(changes.old_value)),0) + COALESCE(SUM(length(changes.new_value)),0)"
+                    " FROM changes WHERE " + condition, params).fetchone()[0]
+                doomed = db.execute(
+                    "SELECT DISTINCT COALESCE(commit_tail,seq) FROM changes WHERE " + condition,
+                    params).fetchall()
+                db.execute(
+                    "DELETE FROM cold_row_bytes WHERE seq IN"
+                    " (SELECT seq FROM changes WHERE " + condition + ")", params)
+                deleted = db.execute("DELETE FROM changes WHERE " + condition, params).rowcount
+                for (tail,) in doomed:
+                    remaining = db.execute(
+                        "SELECT COALESCE(SUM(b.nbytes),0) FROM changes c"
+                        " JOIN cold_row_bytes b ON b.seq=c.seq"
+                        " WHERE COALESCE(c.commit_tail,c.seq)=?", (tail,)).fetchone()[0]
+                    db.execute("UPDATE cold_groups SET referenced_bytes=? WHERE group_tail=?",
+                               (int(remaining), tail))
+                if freed_hot:
+                    self._bump_hot_used(db, -int(freed_hot))
+                return deleted
+            if horizons:
+                return db.execute("DELETE FROM changes WHERE " + condition, params).rowcount
+            return db.execute("DELETE FROM changes WHERE " + condition, params).rowcount
 
     def start_bootstrap(self, consumer):
         """Begin a snapshot load for ``consumer``; return ``(ticket, cut)``."""
@@ -666,43 +1237,69 @@ class ChangeFeed:
         returns ``()`` and ends the ticket without advancing the watermark.
         """
         parsed = self._validate_batch(operations)
-        with closing(self._db()) as db, db:
+        if not self._tiered:
+            with closing(self._db()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                produced = self._commit_batch_txn(db, ticket, parsed)
+                return tuple(produced)
+        # Tiered path commits manually so the post-commit crash boundary is
+        # strictly after durability, matching the single put/delete paths.
+        db = self._db()
+        try:
             db.execute("BEGIN IMMEDIATE")
-            self._purge_expired_observations(db)
-            row = db.execute("SELECT conflicted FROM observations WHERE ticket=?", (ticket,)).fetchone()
-            if row is None:
-                raise KeyError(ticket)
-            conflicted = row[0]
-            ranges = tuple(db.execute(
-                "SELECT lower, upper FROM observation_ranges WHERE ticket=? ORDER BY lower", (ticket,)))
-            # Coverage first, conflict second, even when nothing would change.
-            for _, key, _ in parsed:
-                if not any(lower <= key < upper for lower, upper in ranges):
-                    raise ValueError("batch key is outside the observed ranges: %r" % key)
-            if conflicted:
-                raise ObservationConflict("the observed ranges changed after the ticket cut")
-            produced = []
-            for index, (kind, key, value) in enumerate(parsed):
-                if kind == "put":
-                    seq = self._apply_put(db, key, value, exclude_ticket=ticket)
-                else:
-                    seq = self._apply_delete(db, key, exclude_ticket=ticket)
-                if seq is not None:
-                    produced.append(seq)
-                # Test-only injection: failing inside the batch transaction
-                # proves a SQL error leaves no half-batch behind anywhere.
-                if index == 0 and os.environ.get("CHANGEFEED_FAIL_BATCH") == "1":
-                    raise RuntimeError("injected failure after the first batch operation")
+            produced = self._commit_batch_txn(db, ticket, parsed)
             if produced:
-                # All rows of this transaction share the group's final seq so
-                # batch consumers always receive the migration as one group.
-                tail = produced[-1]
-                db.execute("UPDATE changes SET commit_tail=? WHERE seq>=?", (tail, produced[0]))
-            # A SQL error above rolls the whole transaction back, so the ticket
-            # stays open and no KV/event/watermark/conflict effect survives.
-            db.execute("DELETE FROM observation_ranges WHERE ticket=?", (ticket,))
-            db.execute("DELETE FROM observations WHERE ticket=?", (ticket,))
-            return tuple(produced)
+                # Budget enforcement precedes ticket consumption: a
+                # LogCommitTooLarge or cold failure keeps the ticket live and
+                # rolls back every KV/event/conflict effect, so the batch
+                # remains retryable under the original rules.
+                self._enforce_hot_budget(db, self._new_payload_bytes(db, tuple(produced)))
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+        if produced:
+            _tier_crash_point("post_commit")
+        return tuple(produced)
+
+    def _commit_batch_txn(self, db, ticket, parsed):
+        self._purge_expired_observations(db)
+        row = db.execute("SELECT conflicted FROM observations WHERE ticket=?", (ticket,)).fetchone()
+        if row is None:
+            raise KeyError(ticket)
+        conflicted = row[0]
+        ranges = tuple(db.execute(
+            "SELECT lower, upper FROM observation_ranges WHERE ticket=? ORDER BY lower", (ticket,)))
+        # Coverage first, conflict second, even when nothing would change.
+        for _, key, _ in parsed:
+            if not any(lower <= key < upper for lower, upper in ranges):
+                raise ValueError("batch key is outside the observed ranges: %r" % key)
+        if conflicted:
+            raise ObservationConflict("the observed ranges changed after the ticket cut")
+        produced = []
+        for index, (kind, key, value) in enumerate(parsed):
+            if kind == "put":
+                seq = self._apply_put(db, key, value, exclude_ticket=ticket)
+            else:
+                seq = self._apply_delete(db, key, exclude_ticket=ticket)
+            if seq is not None:
+                produced.append(seq)
+            # Test-only injection: failing inside the batch transaction
+            # proves a SQL error leaves no half-batch behind anywhere.
+            if index == 0 and os.environ.get("CHANGEFEED_FAIL_BATCH") == "1":
+                raise RuntimeError("injected failure after the first batch operation")
+        if produced:
+            # All rows of this transaction share the group's final seq so
+            # batch consumers always receive the migration as one group.
+            tail = produced[-1]
+            db.execute("UPDATE changes SET commit_tail=? WHERE seq>=?", (tail, produced[0]))
+        # A SQL error above rolls the whole transaction back, so the ticket
+        # stays open and no KV/event/watermark/conflict effect survives.
+        db.execute("DELETE FROM observation_ranges WHERE ticket=?", (ticket,))
+        db.execute("DELETE FROM observations WHERE ticket=?", (ticket,))
+        return produced
 
     # ------------------------------------------------------------------
     # Whole-commit batch consumers for index replicas
@@ -762,7 +1359,8 @@ class ChangeFeed:
                     " WHERE commit_tail=? OR (commit_tail IS NULL AND seq=?) ORDER BY seq",
                     (tail, tail)).fetchall()
                 events = tuple({"seq": r[0], "key": r[1], "operation": r[2],
-                                "old": r[3], "new": r[4]} for r in event_rows)
+                                "old": r[3], "new": r[4], "_group_tail": tail}
+                               for r in event_rows)
                 if not groups:
                     groups.append((tail, events))  # first group always ships whole
                     used = len(events)
@@ -771,6 +1369,15 @@ class ChangeFeed:
                     used += len(events)
                 else:
                     break
+            if self._tiered:
+                # The whole page is selected on the primary under one read
+                # transaction; cold bytes are then fetched as an all-or-nothing
+                # step so a group is never split across a cold outage.
+                selected = [event for _, events in groups for event in events]
+                self._load_cold_payloads(db, selected)
+            for _, events in groups:
+                for event in events:
+                    event.pop("_group_tail", None)
             return tuple(groups)
 
     def acknowledge_commit(self, consumer, last_seq):
@@ -929,6 +1536,12 @@ class _ManagedChangeFeed:
                 raise ValueError("source database does not exist: " + source_path)
             if source_path == self._control:
                 raise ValueError("control and source paths must be distinct files")
+            with closing(sqlite3.connect(source_path)) as probe:
+                if probe.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tier_config'").fetchone() \
+                        and probe.execute("SELECT 1 FROM tier_config WHERE id=1").fetchone():
+                    raise ValueError(
+                        "tiered databases are an independent deployment and cannot be managed sources")
             _enable_wal(source_path)
             _enable_wal(self._control)
             with closing(self._control_db()) as db, db:
